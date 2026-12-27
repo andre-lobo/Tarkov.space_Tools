@@ -22,7 +22,7 @@ const CHANNEL_COLORS: [Color32; 3] = [
 ];
 
 const LIST_WIDTH: f32 = 238.0;
-const CARD_HEIGHT: f32 = 474.0;
+const CARD_HEIGHT: f32 = 464.0;
 
 /// Kept globally so the colors can be restored from any exit path.
 static ENGINE: OnceLock<Shared> = OnceLock::new();

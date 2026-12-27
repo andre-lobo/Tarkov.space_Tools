@@ -571,7 +571,7 @@ impl eframe::App for RaidRadar {
             .frame(
                 egui::Frame::none()
                     .fill(BG)
-                    .inner_margin(egui::Margin::symmetric(20.0, 10.0)),
+                    .inner_margin(egui::Margin::symmetric(12.0, 10.0)),
             )
             .show(ctx, |ui| {
                 row(ui, 32.0, |ui| {
@@ -665,7 +665,7 @@ impl eframe::App for RaidRadar {
             .frame(
                 egui::Frame::none()
                     .fill(BG)
-                    .inner_margin(egui::Margin::same(20.0)),
+                    .inner_margin(egui::Margin::symmetric(12.0, 14.0)),
             )
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
@@ -721,7 +721,10 @@ impl eframe::App for RaidRadar {
                         }
                     });
                 });
-                tab_bar(ui, &mut self.tab);
+                // Everything below belongs to the open tab and stays inside its border.
+                let page = tab_frame(ui, &mut self.tab);
+                let mut page = ui.new_child(egui::UiBuilder::new().max_rect(page));
+                let ui = &mut page;
                 if self.tab == Tab::RaidVision {
                     self.vision.ui(ui);
                     return;
@@ -1113,50 +1116,74 @@ fn row<R>(ui: &mut egui::Ui, height: f32, content: impl FnOnce(&mut egui::Ui) ->
     .inner
 }
 
-/// Tool switcher under the header: two bordered halves, the open one filled.
-fn tab_bar(ui: &mut egui::Ui, tab: &mut Tab) {
-    let (bar, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 40.0),
-        egui::Sense::hover(),
-    );
-    let gap = 8.0;
-    let size = egui::vec2((bar.width() - gap) / 2.0, bar.height());
-    for (i, (value, text)) in [
+/// Tabs on top of a bordered page. The open tab shares the page's border and has no
+/// line under it, so both read as one piece. Returns the area inside the page.
+fn tab_frame(ui: &mut egui::Ui, tab: &mut Tab) -> egui::Rect {
+    const HEIGHT: f32 = 38.0;
+    const WIDTH: f32 = 170.0;
+    let area = ui.available_rect_before_wrap();
+    let page = egui::Rect::from_min_max(area.min + egui::vec2(0.0, HEIGHT), area.max).shrink(0.5);
+    let line = |color| egui::Stroke::new(1.0_f32, color);
+    let top = egui::Rounding {
+        nw: 8.0,
+        ne: 8.0,
+        sw: 0.0,
+        se: 0.0,
+    };
+
+    let tabs = [
         (Tab::RaidVision, "Raid Vision"),
         (Tab::RaidMonitor, "Raid Monitor"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let min = bar.min + egui::vec2(i as f32 * (size.x + gap), 0.0);
-        let rect = egui::Rect::from_min_size(min, size);
+    ];
+    let mut items = Vec::new();
+    for (i, (value, text)) in tabs.into_iter().enumerate() {
+        let left = page.left() + 14.0 + i as f32 * (WIDTH + 6.0);
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(left, area.top() + 0.5),
+            egui::pos2(left + WIDTH, page.top()),
+        );
         let response = ui
             .interact(rect, ui.id().with(("tab", i)), egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.clicked() {
+            *tab = value;
+        }
+        items.push((value, text, rect, response));
+    }
+
+    let painter = ui.painter();
+    painter.rect(page, 8.0, BG, line(ACCENT));
+    for (value, text, rect, response) in items {
         let on = *tab == value;
         response.widget_info(|| {
             egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, text)
         });
-        let (fill, border, color) = if on {
-            (ACCENT, ACCENT, BG)
-        } else if response.hovered() {
-            (PANEL, ACCENT, TEXT)
+        let color = if on {
+            let bottom = rect.bottom();
+            painter.rect(rect.with_max_y(bottom - 1.0), top, BG, line(ACCENT));
+            // Opens the tab into the page.
+            let seam = rect.shrink2(egui::vec2(1.0, 0.0));
+            let seam = seam.with_min_y(bottom - 3.0).with_max_y(bottom + 2.0);
+            painter.rect_filled(seam, 0.0, BG);
+            ACCENT
         } else {
-            (PANEL, BORDER, TEXT)
+            let closed = rect.with_max_y(rect.bottom() - 1.0).with_min_y(rect.top() + 4.0);
+            painter.rect(closed, top, PANEL, line(BORDER));
+            if response.hovered() {
+                TEXT
+            } else {
+                MUTED
+            }
         };
-        ui.painter()
-            .rect(rect.shrink(0.5), 7.0, fill, egui::Stroke::new(1.0_f32, border));
-        ui.painter().text(
+        painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             text,
             egui::FontId::proportional(15.5),
             color,
         );
-        if response.clicked() {
-            *tab = value;
-        }
     }
+    page.shrink2(egui::vec2(14.0, 12.0))
 }
 
 /// Rounded status badge with a colored dot + label (e.g. "Monitoring · live").
