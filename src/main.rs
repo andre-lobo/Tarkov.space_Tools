@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod vision;
+
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -14,11 +16,11 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{TrayIconBuilder, TrayIconEvent};
 use windows::Win32::System::Diagnostics::Debug::Beep;
 
-const APP_TITLE: &str = "Tarkov.space - Raid Monitor";
+const APP_TITLE: &str = "Tarkov.space Tools";
 const GAME_EXE: &str = "EscapeFromTarkov.exe";
-const RELEASES_URL: &str = "https://github.com/andre-lobo/Tarkov.space_RaidMonitor/releases/latest";
+const RELEASES_URL: &str = "https://github.com/andre-lobo/Tarkov.space_Tools/releases/latest";
 const RELEASE_API: &str =
-    "https://api.github.com/repos/andre-lobo/Tarkov.space_RaidMonitor/releases/latest";
+    "https://api.github.com/repos/andre-lobo/Tarkov.space_Tools/releases/latest";
 
 #[derive(Clone, PartialEq)]
 enum UpdateStatus {
@@ -43,6 +45,7 @@ fn app_version() -> String {
 // ---- Colors ----
 const BG: egui::Color32 = egui::Color32::from_rgb(0x14, 0x16, 0x1A); // #14161A
 const PANEL: egui::Color32 = egui::Color32::from_rgb(0x1D, 0x20, 0x26);
+const BORDER: egui::Color32 = egui::Color32::from_rgb(0x4A, 0x50, 0x5A);
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(0xC4, 0xAB, 0x7A); // #C4AB7A
 const GREEN: egui::Color32 = egui::Color32::from_rgb(0x3F, 0xD1, 0x7A);
 const RED: egui::Color32 = egui::Color32::from_rgb(0xE0, 0x4F, 0x4F);
@@ -58,9 +61,22 @@ fn decode_png(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((img.into_raw(), w, h))
 }
 
+/// One tool per tab.
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    RaidVision,
+    RaidMonitor,
+}
+
 fn main() -> eframe::Result<()> {
+    // Two copies would fight over the hot-keys and send every alert twice.
+    if !claim_single_instance() {
+        show_running_instance();
+        return Ok(());
+    }
+
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([660.0, 700.0])
+        .with_inner_size([660.0, 760.0])
         .with_resizable(false)
         .with_maximize_button(false)
         .with_title(APP_TITLE);
@@ -77,7 +93,9 @@ fn main() -> eframe::Result<()> {
         viewport,
         ..Default::default()
     };
-    eframe::run_native(APP_TITLE, options, Box::new(|cc| Ok(Box::new(RaidRadar::new(cc)))))
+    let result = eframe::run_native(APP_TITLE, options, Box::new(|cc| Ok(Box::new(RaidRadar::new(cc)))));
+    vision::shutdown();
+    result
 }
 
 #[derive(Clone, PartialEq)]
@@ -265,6 +283,8 @@ struct Shared {
 }
 
 struct RaidRadar {
+    tab: Tab,
+    vision: vision::Panel,
     folder: String,
     prev_folder: String,
     shared: Arc<Mutex<Shared>>,
@@ -317,6 +337,8 @@ impl RaidRadar {
         spawn_tray(cc.egui_ctx.clone(), visible.clone());
 
         Self {
+            tab: Tab::RaidVision,
+            vision: vision::Panel::new(&cc.egui_ctx),
             prev_folder: folder.clone(),
             folder,
             shared,
@@ -438,9 +460,10 @@ fn spawn_tray(ctx: egui::Context, visible: Arc<AtomicBool>) {
             let visible = visible.clone();
             MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
                 if ev.id == quit_id {
+                    vision::shutdown();
                     std::process::exit(0);
                 } else if ev.id == toggle_id {
-                    let show = !visible.load(Ordering::Relaxed);
+                    let show = !window_is_visible();
                     visible.store(show, Ordering::Relaxed);
                     set_window_visible(show);
                     ctx.request_repaint();
@@ -542,6 +565,102 @@ impl eframe::App for RaidRadar {
             history,
         ) = snap;
 
+        // ---- Bottom bar: history + minimize to tray ----
+        // (egui needs side panels before the central one, or they overlap it)
+        egui::TopBottomPanel::bottom("bottom_bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::symmetric(20.0, 10.0)),
+            )
+            .show(ctx, |ui| {
+                row(ui, 32.0, |ui| {
+                    if self.tab == Tab::RaidMonitor {
+                        let label = if history.is_empty() {
+                            "Match history".to_string()
+                        } else {
+                            format!("Match history (last {})", history.len())
+                        };
+                        if ui
+                            .add_sized(
+                                [180.0, 32.0],
+                                egui::Button::new(egui::RichText::new(label).color(BG).strong())
+                                    .fill(ACCENT),
+                            )
+                            .clicked()
+                        {
+                            self.show_history = true;
+                        }
+                        ui.add_space(12.0);
+                    }
+                    ui.label(egui::RichText::new(app_version()).size(10.5).color(MUTED));
+                    ui.add_space(10.0);
+
+                    // Update check
+                    let st = self.update.lock().unwrap().clone();
+                    match st {
+                        UpdateStatus::Idle | UpdateStatus::Error => {
+                            let txt = if st == UpdateStatus::Error {
+                                "Check updates (failed \u{2013} retry)"
+                            } else {
+                                "Check updates"
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(txt).size(11.0).color(TEXT),
+                                    )
+                                    .fill(PANEL),
+                                )
+                                .clicked()
+                            {
+                                check_update(ctx.clone(), self.update.clone());
+                            }
+                        }
+                        UpdateStatus::Checking => {
+                            ui.label(egui::RichText::new("Checking\u{2026}").size(11.0).color(MUTED));
+                        }
+                        UpdateStatus::UpToDate => {
+                            ui.label(
+                                egui::RichText::new("Up to date").size(11.0).color(GREEN),
+                            );
+                        }
+                        UpdateStatus::Available => {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Update available!")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(BG),
+                                    )
+                                    .fill(ACCENT),
+                                )
+                                .clicked()
+                            {
+                                open_url(RELEASES_URL);
+                            }
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_sized(
+                                [150.0, 32.0],
+                                egui::Button::new(
+                                    egui::RichText::new("Minimize to tray").color(TEXT),
+                                )
+                                .fill(PANEL),
+                            )
+                            .clicked()
+                        {
+                            self.visible.store(false, Ordering::Relaxed);
+                            set_window_visible(false);
+                        }
+                    });
+                });
+            });
+
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -566,13 +685,16 @@ impl eframe::App for RaidRadar {
                         ui.label(egui::RichText::new("Tarkov").size(20.0).strong().color(TEXT));
                         ui.label(egui::RichText::new(".space").size(20.0).strong().color(TLD));
                         ui.label(
-                            egui::RichText::new("  Raid Monitor")
+                            egui::RichText::new(" Tools")
                                 .size(20.0)
                                 .strong()
                                 .color(ACCENT),
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.tab != Tab::RaidMonitor {
+                            return;
+                        }
                         let test = ui.add(
                             egui::Button::new(egui::RichText::new("Test").color(BG).strong())
                                 .fill(ACCENT),
@@ -599,6 +721,11 @@ impl eframe::App for RaidRadar {
                         }
                     });
                 });
+                tab_bar(ui, &mut self.tab);
+                if self.tab == Tab::RaidVision {
+                    self.vision.ui(ui);
+                    return;
+                }
                 ui.label(
                     egui::RichText::new("Cross-profile same-raid detector (PMC / SCAV, by IP)")
                         .size(12.0)
@@ -729,100 +856,6 @@ impl eframe::App for RaidRadar {
                         }
 
                     });
-            });
-
-        // ---- Bottom bar: history + minimize to tray ----
-        egui::TopBottomPanel::bottom("bottom_bar")
-            .frame(
-                egui::Frame::none()
-                    .fill(BG)
-                    .inner_margin(egui::Margin::symmetric(20.0, 10.0)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let label = if history.is_empty() {
-                        "Match history".to_string()
-                    } else {
-                        format!("Match history (last {})", history.len())
-                    };
-                    if ui
-                        .add_sized(
-                            [180.0, 32.0],
-                            egui::Button::new(egui::RichText::new(label).color(BG).strong())
-                                .fill(ACCENT),
-                        )
-                        .clicked()
-                    {
-                        self.show_history = true;
-                    }
-
-                    ui.add_space(12.0);
-                    ui.label(egui::RichText::new(app_version()).size(10.5).color(MUTED));
-                    ui.add_space(10.0);
-
-                    // Update check
-                    let st = self.update.lock().unwrap().clone();
-                    match st {
-                        UpdateStatus::Idle | UpdateStatus::Error => {
-                            let txt = if st == UpdateStatus::Error {
-                                "Check updates (failed \u{2013} retry)"
-                            } else {
-                                "Check updates"
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(txt).size(11.0).color(TEXT),
-                                    )
-                                    .fill(PANEL),
-                                )
-                                .clicked()
-                            {
-                                check_update(ctx.clone(), self.update.clone());
-                            }
-                        }
-                        UpdateStatus::Checking => {
-                            ui.label(egui::RichText::new("Checking\u{2026}").size(11.0).color(MUTED));
-                        }
-                        UpdateStatus::UpToDate => {
-                            ui.label(
-                                egui::RichText::new("Up to date").size(11.0).color(GREEN),
-                            );
-                        }
-                        UpdateStatus::Available => {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("Update available!")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(BG),
-                                    )
-                                    .fill(ACCENT),
-                                )
-                                .clicked()
-                            {
-                                open_url(RELEASES_URL);
-                            }
-                        }
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_sized(
-                                [150.0, 32.0],
-                                egui::Button::new(
-                                    egui::RichText::new("Minimize to tray").color(TEXT),
-                                )
-                                .fill(PANEL),
-                            )
-                            .clicked()
-                        {
-                            self.visible.store(false, Ordering::Relaxed);
-                            set_window_visible(false);
-                        }
-                    });
-                });
             });
 
         // ---- History modal ----
@@ -1065,6 +1098,63 @@ impl eframe::App for RaidRadar {
                 };
                 save_discord(&cfg);
             }
+        }
+    }
+}
+
+/// Horizontal row whose items are centered in a fixed height, whatever comes first.
+fn row<R>(ui: &mut egui::Ui, height: f32, content: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let size = egui::vec2(ui.available_width(), height);
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        ui.set_min_height(height);
+        content(ui)
+    })
+    .inner
+}
+
+/// Tool switcher under the header: two bordered halves, the open one filled.
+fn tab_bar(ui: &mut egui::Ui, tab: &mut Tab) {
+    let (bar, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 40.0),
+        egui::Sense::hover(),
+    );
+    let gap = 8.0;
+    let size = egui::vec2((bar.width() - gap) / 2.0, bar.height());
+    for (i, (value, text)) in [
+        (Tab::RaidVision, "Raid Vision"),
+        (Tab::RaidMonitor, "Raid Monitor"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let min = bar.min + egui::vec2(i as f32 * (size.x + gap), 0.0);
+        let rect = egui::Rect::from_min_size(min, size);
+        let response = ui
+            .interact(rect, ui.id().with(("tab", i)), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let on = *tab == value;
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, text)
+        });
+        let (fill, border, color) = if on {
+            (ACCENT, ACCENT, BG)
+        } else if response.hovered() {
+            (PANEL, ACCENT, TEXT)
+        } else {
+            (PANEL, BORDER, TEXT)
+        };
+        ui.painter()
+            .rect(rect.shrink(0.5), 7.0, fill, egui::Stroke::new(1.0_f32, border));
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::proportional(15.5),
+            color,
+        );
+        if response.clicked() {
+            *tab = value;
         }
     }
 }
@@ -1937,6 +2027,10 @@ fn parse_raids(log: &Path) -> std::io::Result<Vec<Raid>> {
 // ---- Game process detection ----
 
 fn is_game_running() -> bool {
+    process_running(GAME_EXE)
+}
+
+fn process_running(exe: &str) -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -1960,7 +2054,7 @@ fn is_game_running() -> bool {
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                if name.eq_ignore_ascii_case(GAME_EXE) {
+                if name.eq_ignore_ascii_case(exe) {
                     found = true;
                     break;
                 }
@@ -1997,6 +2091,37 @@ fn main_hwnd() -> Option<windows::Win32::Foundation::HWND> {
         let mut data: (u32, Option<HWND>) = (GetCurrentProcessId(), None);
         let _ = EnumWindows(Some(cb), LPARAM(&mut data as *mut _ as isize));
         data.1
+    }
+}
+
+fn window_is_visible() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    main_hwnd().is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd) }.as_bool())
+}
+
+/// False when another copy of the app is already open. The handle is kept for
+/// the life of the process on purpose: Windows frees it when we exit.
+fn claim_single_instance() -> bool {
+    use windows::core::w;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    unsafe {
+        CreateMutexW(None, false, w!("TarkovSpaceTools.SingleInstance")).is_err()
+            || GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}
+
+fn show_running_instance() {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_SHOW,
+    };
+    let title = HSTRING::from(APP_TITLE);
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
 }
 

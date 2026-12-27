@@ -26,7 +26,7 @@ jobs:
 
       - name: Prepare asset
         shell: pwsh
-        run: Copy-Item "target/release/raid-ip-monitor.exe" "TarkovSpace_RaidMonitor.exe"
+        run: Copy-Item "target/release/tarkov-space-tools.exe" "TarkovSpace_Tools.exe"
 
       - name: Release info
         id: rel
@@ -66,4 +66,4 @@ jobs:
           body: |
             Automatic build ${{ github.run_number }}
             hash=${{ github.sha }}
-          files: TarkovSpace_RaidMonitor.exe
+          files: TarkovSpace_Tools.exe

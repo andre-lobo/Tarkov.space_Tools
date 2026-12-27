@@ -2,10 +2,10 @@
 name = "raidradar"
 version = "1.0.0"
 edition = "2021"
-description = "Tarkov same-raid checker (by server IP)"
+description = "Tarkov.space Tools: raid monitor and monitor color presets"
 
 [[bin]]
-name = "raid-ip-monitor"
+name = "tarkov-space-tools"
 path = "src/main.rs"
 
 [dependencies]
@@ -19,6 +19,10 @@ windows = { version = "0.58", features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_ColorSystem",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
     "Win32_Foundation",
