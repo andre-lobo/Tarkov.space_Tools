@@ -6,15 +6,14 @@ mod gamma;
 mod keys;
 mod profiles;
 
-use crate::{row, status_pill, ACCENT, BG, GREEN, MUTED, PANEL, RED, TEXT};
-use eframe::egui::{self, vec2, Align, Align2, Color32, FontId, Layout, RichText, Sense, Stroke};
+use crate::lang::tr;
+use crate::theme::*;
+use eframe::egui::{self, vec2, Align, Align2, Color32, FontId, Layout, Sense, Stroke};
 use engine::{Shared, State};
 use gamma::{Outcome, Settings};
 use profiles::NORMAL;
 use std::sync::OnceLock;
 
-const ROW: Color32 = Color32::from_rgb(0x24, 0x28, 0x2F);
-const ROW_ACTIVE: Color32 = Color32::from_rgb(0x33, 0x30, 0x28);
 const CHANNEL_COLORS: [Color32; 3] = [
     Color32::from_rgb(0xE8, 0x5C, 0x5C),
     Color32::from_rgb(0x4F, 0xC9, 0x73),
@@ -22,7 +21,7 @@ const CHANNEL_COLORS: [Color32; 3] = [
 ];
 
 const LIST_WIDTH: f32 = 238.0;
-const CARD_HEIGHT: f32 = 464.0;
+const CARD_HEIGHT: f32 = 488.0;
 
 /// Kept globally so the colors can be restored from any exit path.
 static ENGINE: OnceLock<Shared> = OnceLock::new();
@@ -55,6 +54,16 @@ impl Panel {
         let state = ENGINE.get_or_init(|| engine::start(ctx.clone())).clone();
         Self {
             state,
+            channel: None,
+            rename: None,
+            confirm_delete: false,
+        }
+    }
+
+    #[cfg(feature = "shots")]
+    pub fn sample() -> Self {
+        Self {
+            state: engine::sample(),
             channel: None,
             rename: None,
             confirm_delete: false,
@@ -100,21 +109,21 @@ impl Panel {
     fn display_row(&mut self, ui: &mut egui::Ui, state: &mut State) {
         row(ui, 30.0, |ui| {
             ui.spacing_mut().interact_size.y = 28.0;
-            ui.label(RichText::new("Display").size(13.0).color(MUTED));
+            ui.label(text(tr("Display"), 13.0, MUTED));
             let current = match &state.target {
-                None => "All displays".to_string(),
+                None => tr("All displays").to_string(),
                 Some(device) => state
                     .displays
                     .iter()
                     .find(|d| d.device == *device)
-                    .map_or_else(|| "Disconnected display".into(), |d| d.label.clone()),
+                    .map_or_else(|| tr("Disconnected display").into(), |d| d.label.clone()),
             };
             let mut target = state.target.clone();
             egui::ComboBox::from_id_salt("vision-display")
-                .width(330.0)
+                .width(300.0)
                 .selected_text(current)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut target, None, "All displays");
+                    ui.selectable_value(&mut target, None, tr("All displays"));
                     for d in &state.displays {
                         ui.selectable_value(&mut target, Some(d.device.clone()), &d.label);
                     }
@@ -124,35 +133,30 @@ impl Panel {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (text, color, hint) = match state.outcome {
+                let (label, color, hint) = match state.outcome {
                     Some(Outcome::Rejected) => (
-                        "Not applied",
+                        tr("Not applied"),
                         RED,
-                        "The display or its driver refused the change.",
+                        tr("The display or its driver refused the change."),
                     ),
                     Some(Outcome::Limited) => (
-                        "At Windows limit",
+                        tr("At Windows limit"),
                         ACCENT,
-                        "Windows blocks curves this strong, so the closest allowed one is on screen.",
+                        tr("Windows blocks curves this strong, so the closest allowed one is on screen."),
                     ),
                     _ if state.settings() == Settings::default() => {
-                        ("Normal colors", MUTED, "The monitor is not being changed.")
+                        (tr("Normal colors"), MUTED, tr("The monitor is not being changed."))
                     }
-                    _ => ("Applied", GREEN, "These colors are on screen now."),
+                    _ => (tr("Applied"), GREEN, tr("These colors are on screen now.")),
                 };
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.spacing_mut().interact_size.y = 18.0;
-                    status_pill(ui, text, color)
-                })
-                .response
-                .on_hover_text(hint);
+                status_pill(ui, label, color).on_hover_text(hint);
             });
         });
     }
 
     /// Left card. Returns true when the user asked to import presets.
     fn preset_list(&mut self, ui: &mut egui::Ui, state: &mut State) -> bool {
-        heading(ui, "PRESETS", "click to apply");
+        heading(ui, tr("PRESETS"), tr("click to apply"));
 
         let mut clicked = None;
         egui::ScrollArea::vertical()
@@ -180,16 +184,16 @@ impl Panel {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let half = (ui.available_width() - 8.0) / 2.0;
                 if ui
-                    .add_sized([half, 30.0], primary("New preset"))
-                    .on_hover_text("Creates a preset from the colors on screen")
+                    .add_sized([half, 30.0], primary(tr("New preset")))
+                    .on_hover_text(tr("Creates a preset from the colors on screen"))
                     .clicked()
                 {
                     let name = state.create();
                     self.start_rename(&name);
                 }
                 import = ui
-                    .add_sized([half, 30.0], secondary("Import"))
-                    .on_hover_text("Loads the presets of Gapa / Gamma Panel (gapa.ini)")
+                    .add_sized([half, 30.0], secondary(tr("Import")))
+                    .on_hover_text(tr("Loads the presets of Gapa / Gamma Panel (gapa.ini)"))
                     .clicked();
             });
         });
@@ -212,24 +216,21 @@ impl Panel {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if modified {
                     if ui
-                        .add_sized([120.0, 30.0], primary("Save changes"))
+                        .add_sized([120.0, 30.0], primary(tr("Save changes")))
                         .clicked()
                     {
                         state.save_changes();
                     }
-                    if ui.add_sized([70.0, 30.0], secondary("Undo")).clicked() {
+                    if ui.add_sized([70.0, 30.0], secondary(tr("Undo"))).clicked() {
                         state.set(saved);
                     }
                 } else {
-                    ui.add_sized(
-                        [120.0, 30.0],
-                        egui::Label::new(RichText::new("All saved").size(12.0).color(MUTED)),
-                    );
+                    ui.label(text(tr("All saved"), 12.5, MUTED));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
-                        .add_sized([110.0, 30.0], secondary("Reset colors"))
-                        .on_hover_text("Back to the monitor's normal colors")
+                        .add_sized([110.0, 30.0], secondary(tr("Reset colors")))
+                        .on_hover_text(tr("Back to the monitor's normal colors"))
                         .clicked()
                     {
                         state.set(Settings::default());
@@ -280,7 +281,7 @@ impl Panel {
                 }
 
                 ui.add(
-                    egui::Label::new(RichText::new(name).size(18.0).strong().color(ACCENT))
+                    egui::Label::new(bold(name, 18.0, ACCENT))
                         .truncate(),
                 );
                 if name == NORMAL {
@@ -289,11 +290,11 @@ impl Panel {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if self.confirm_delete {
-                        if ui.add_sized([62.0, 26.0], secondary("Keep")).clicked() {
+                        if ui.add_sized([62.0, 26.0], secondary(tr("Keep"))).clicked() {
                             self.confirm_delete = false;
                         }
                         let delete = egui::Button::new(
-                            RichText::new("Delete").size(12.5).strong().color(BG),
+                            bold(tr("Delete"), 12.5, BG),
                         )
                         .fill(RED);
                         if ui.add_sized([62.0, 26.0], delete).clicked() {
@@ -301,10 +302,10 @@ impl Panel {
                             state.delete(name);
                         }
                     } else {
-                        if ui.add_sized([62.0, 26.0], secondary("Delete")).clicked() {
+                        if ui.add_sized([62.0, 26.0], secondary(tr("Delete"))).clicked() {
                             self.confirm_delete = true;
                         }
-                        if ui.add_sized([66.0, 26.0], secondary("Rename")).clicked() {
+                        if ui.add_sized([80.0, 26.0], secondary(tr("Rename"))).clicked() {
                             self.start_rename(name);
                         }
                     }
@@ -315,33 +316,32 @@ impl Panel {
 
     fn hotkey_row(&mut self, ui: &mut egui::Ui, state: &mut State, name: &str) {
         row(ui, 28.0, |ui| {
-            ui.label(RichText::new("Hotkey").size(13.0).color(MUTED));
+            ui.label(text(tr("Hotkey"), 13.0, MUTED));
             let hotkey = state.profile(name).and_then(|p| p.hotkey);
             let capturing = state.capture.as_deref() == Some(name);
-            let (text, color) = match (capturing, hotkey) {
-                (true, _) => ("Press a key\u{2026}".to_string(), ACCENT),
+            let (label, color) = match (capturing, hotkey) {
+                (true, _) => (tr("Press a key\u{2026}").to_string(), ACCENT),
                 (_, Some(h)) => (h.to_string(), TEXT),
-                (_, None) => ("Click to set".to_string(), MUTED),
+                (_, None) => (tr("Click to set").to_string(), MUTED),
             };
-            let button = egui::Button::new(RichText::new(text).size(13.0).strong().color(color))
+            let button = egui::Button::new(bold(label, 13.0, color))
                 .fill(ROW)
                 .stroke(Stroke::new(1.0_f32, if capturing { ACCENT } else { ROW }));
             if ui
                 .add_sized([130.0, 28.0], button)
-                .on_hover_text("Click, then press the key. Esc cancels.")
+                .on_hover_text(tr("Click, then press the key. Esc cancels."))
                 .clicked()
             {
                 state.capture = (!capturing).then(|| name.to_string());
             }
             if hotkey.is_some() && !capturing {
-                if ui.add_sized([56.0, 28.0], secondary("Clear")).clicked() {
+                if ui.add_sized([56.0, 28.0], secondary(tr("Clear"))).clicked() {
                     state.set_hotkey(name, None);
                 }
                 if state.polled_only.contains(name) {
-                    ui.label(RichText::new("shared key").size(11.0).color(MUTED))
+                    ui.label(text(tr("shared key"), 11.0, MUTED))
                         .on_hover_text(
-                            "Windows or another program also uses this key. The preset still \
-                             works, but that program and the game receive the key too.",
+                            tr("Windows or another program also uses this key. The preset still works, but that program and the game receive the key too."),
                         );
                 }
             }
@@ -353,19 +353,20 @@ impl Panel {
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().interact_size.y = 24.0;
             let choices = [
-                ("All colors", None, ACCENT),
-                ("Red", Some(0), CHANNEL_COLORS[0]),
-                ("Green", Some(1), CHANNEL_COLORS[1]),
-                ("Blue", Some(2), CHANNEL_COLORS[2]),
+                (tr("All colors"), None, ACCENT),
+                (tr("Red"), Some(0), CHANNEL_COLORS[0]),
+                (tr("Green"), Some(1), CHANNEL_COLORS[1]),
+                (tr("Blue"), Some(2), CHANNEL_COLORS[2]),
             ];
             for (text, value, color) in choices {
                 let on = self.channel == value;
-                let button = egui::Button::new(RichText::new(text).size(12.0).strong().color(
+                let button = egui::Button::new(bold(text, 12.0, 
                     if on { BG } else { MUTED },
                 ))
                 .fill(if on { color } else { ROW });
-                let width = if value.is_none() { 84.0 } else { 60.0 };
+                let width = if value.is_none() { 106.0 } else { 68.0 };
                 if ui.add_sized([width, 24.0], button).clicked() {
                     self.channel = value;
                 }
@@ -381,17 +382,17 @@ impl Panel {
         let mut shown = settings[edited.start];
         let mut changed = false;
         let mults = gamma::MIN_MULT..=gamma::MAX_MULT;
-        if slider(ui, "Gamma", &mut shown.gamma, mults.clone(), 1.0, "") {
+        if slider(ui, tr("Gamma"), &mut shown.gamma, mults.clone(), 1.0, "") {
             settings[edited.clone()].iter_mut().for_each(|c| c.gamma = shown.gamma);
             changed = true;
         }
         let mut percent = shown.brightness * 100.0;
-        if slider(ui, "Brightness", &mut percent, -100.0..=100.0, 0.0, "%") {
+        if slider(ui, tr("Brightness"), &mut percent, -100.0..=100.0, 0.0, "%") {
             let brightness = percent.round() / 100.0;
             settings[edited.clone()].iter_mut().for_each(|c| c.brightness = brightness);
             changed = true;
         }
-        if slider(ui, "Contrast", &mut shown.contrast, mults, 1.0, "") {
+        if slider(ui, tr("Contrast"), &mut shown.contrast, mults, 1.0, "") {
             settings[edited].iter_mut().for_each(|c| c.contrast = shown.contrast);
             changed = true;
         }
@@ -408,9 +409,7 @@ fn footer(ui: &mut egui::Ui, state: &mut State) {
     let mut keep = state.keep_applied;
     ui.checkbox(
         &mut keep,
-        RichText::new("Re-apply automatically if the game or Windows resets the colors")
-            .size(12.5)
-            .color(TEXT),
+        text(tr("Re-apply automatically if the game or Windows resets the colors"), 12.5, TEXT),
     );
     if keep != state.keep_applied {
         state.keep_applied = keep;
@@ -418,14 +417,14 @@ fn footer(ui: &mut egui::Ui, state: &mut State) {
     }
     let message = if state.gapa_running {
         Some((
-            "Gapa is open and fights for the same hotkeys. Close it to use Raid Vision.",
+            tr("Gapa is open and fights for the same hotkeys. Close it to use Raid Vision."),
             RED,
         ))
     } else {
         state.notice.as_deref().map(|n| (n, ACCENT))
     };
-    if let Some((text, color)) = message {
-        ui.label(RichText::new(text).size(12.5).color(color));
+    if let Some((label, color)) = message {
+        ui.label(text(label, 12.5, color));
     }
 }
 
@@ -468,19 +467,11 @@ fn card(ui: &mut egui::Ui, width: f32, content: impl FnOnce(&mut egui::Ui)) {
 
 fn heading(ui: &mut egui::Ui, title: &str, hint: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(title).size(11.0).strong().color(ACCENT));
+        ui.label(bold(title, 11.0, ACCENT));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(hint).size(11.0).color(MUTED));
+            ui.label(text(hint, 11.0, MUTED));
         });
     });
-}
-
-fn primary(text: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(text).size(12.5).strong().color(BG)).fill(ACCENT)
-}
-
-fn secondary(text: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(text).size(12.5).color(TEXT)).fill(ROW)
 }
 
 /// Name on the left, hot-key on the right. Returns true when clicked.
@@ -542,8 +533,9 @@ fn slider(
     let mut changed = false;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().interact_size.y = 20.0;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(label).size(13.0).color(TEXT));
+            ui.label(text(label, 13.0, TEXT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 changed |= ui
                     .add_sized(
@@ -554,7 +546,7 @@ fn slider(
                             .fixed_decimals(decimals)
                             .suffix(suffix),
                     )
-                    .on_hover_text("Drag, or click to type a value")
+                    .on_hover_text(tr("Drag, or click to type a value"))
                     .changed();
             });
         });

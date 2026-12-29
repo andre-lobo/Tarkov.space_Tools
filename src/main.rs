@@ -1,11 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod lang;
+mod monitor;
+#[cfg(feature = "shots")]
+mod shots;
+mod theme;
+mod update;
 mod vision;
 
 use eframe::egui;
+use lang::{msg, tr, Lang};
+use theme::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,18 +26,6 @@ use windows::Win32::System::Diagnostics::Debug::Beep;
 
 const APP_TITLE: &str = "Tarkov.space Tools";
 const GAME_EXE: &str = "EscapeFromTarkov.exe";
-const RELEASES_URL: &str = "https://github.com/andre-lobo/Tarkov.space_Tools/releases/latest";
-const RELEASE_API: &str =
-    "https://api.github.com/repos/andre-lobo/Tarkov.space_Tools/releases/latest";
-
-#[derive(Clone, PartialEq)]
-enum UpdateStatus {
-    Idle,
-    Checking,
-    UpToDate,
-    Available,
-    Error,
-}
 
 /// Human-readable version string, e.g. "v1.0.0 · build 12 · 14ec9d3".
 /// The hash/build number are injected by build.rs and change every commit.
@@ -41,19 +37,6 @@ fn app_version() -> String {
         env!("BUILD_HASH"),
     )
 }
-
-// ---- Colors ----
-const BG: egui::Color32 = egui::Color32::from_rgb(0x14, 0x16, 0x1A); // #14161A
-const PANEL: egui::Color32 = egui::Color32::from_rgb(0x1D, 0x20, 0x26);
-const BORDER: egui::Color32 = egui::Color32::from_rgb(0x4A, 0x50, 0x5A);
-const ACCENT: egui::Color32 = egui::Color32::from_rgb(0xC4, 0xAB, 0x7A); // #C4AB7A
-const GREEN: egui::Color32 = egui::Color32::from_rgb(0x3F, 0xD1, 0x7A);
-const RED: egui::Color32 = egui::Color32::from_rgb(0xE0, 0x4F, 0x4F);
-const TEXT: egui::Color32 = egui::Color32::from_rgb(0xE6, 0xE6, 0xE6);
-const MUTED: egui::Color32 = egui::Color32::from_rgb(0x9A, 0x9A, 0x9A);
-const TLD: egui::Color32 = egui::Color32::from_rgb(0xC9, 0xB0, 0x83); // ".space" khaki (official)
-const SIDE_PMC: egui::Color32 = egui::Color32::from_rgb(0x35, 0x5E, 0x9C); // blue
-const SIDE_SCAV: egui::Color32 = egui::Color32::from_rgb(0x9C, 0x54, 0x54); // faded red
 
 fn decode_png(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
@@ -69,6 +52,14 @@ enum Tab {
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(feature = "shots")]
+    return shots::run();
+    #[cfg(not(feature = "shots"))]
+    run()
+}
+
+#[cfg_attr(feature = "shots", allow(dead_code))]
+fn run() -> eframe::Result<()> {
     // Two copies would fight over the hot-keys and send every alert twice.
     if !claim_single_instance() {
         show_running_instance();
@@ -98,7 +89,7 @@ fn main() -> eframe::Result<()> {
     result
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Status {
     Idle,
     Same,
@@ -267,19 +258,19 @@ fn short_id(id: &str) -> String {
 }
 
 /// State shared between the UI thread and the background watcher thread.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Shared {
+    /// The folder was looked at at least once.
+    checked: bool,
     monitoring: bool,
     game_running: bool,
     in_raid: bool,
     status: Status,
     headline: String,
     note: String,
-    session: String,
     current: Option<RaidView>,
     previous: Option<RaidView>,
     history: Vec<RaidView>,
-    updates: u64,
 }
 
 struct RaidRadar {
@@ -293,8 +284,10 @@ struct RaidRadar {
     sound_ui: bool,
     icon: Option<egui::TextureHandle>,
     show_history: bool,
+    /// The Logs folder is being changed.
+    edit_folder: bool,
     visible: Arc<AtomicBool>,
-    update: Arc<Mutex<UpdateStatus>>,
+    update: Arc<Mutex<update::Status>>,
     // Discord alert
     show_discord: bool,
     discord_enabled: bool,
@@ -303,12 +296,14 @@ struct RaidRadar {
     discord_token: String,
     discord_user: String,
     discord_shared: Arc<Mutex<DiscordConfig>>,
-    discord_test: Arc<Mutex<String>>,
+    discord_test: Arc<Mutex<Option<monitor::Test>>>,
     discord_test_at: Option<Instant>,
 }
 
 impl RaidRadar {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::install(&cc.egui_ctx);
+        lang::load();
         let folder = load_config();
         let shared = Arc::new(Mutex::new(Shared::default()));
         let sound = Arc::new(AtomicBool::new(true));
@@ -347,8 +342,9 @@ impl RaidRadar {
             sound_ui: true,
             icon,
             show_history: false,
+            edit_folder: false,
             visible,
-            update: Arc::new(Mutex::new(UpdateStatus::Idle)),
+            update: Arc::new(Mutex::new(update::Status::Idle)),
             show_discord: false,
             discord_enabled: dcfg.enabled,
             discord_official: dcfg.official,
@@ -356,52 +352,20 @@ impl RaidRadar {
             discord_token: dcfg.token,
             discord_user: dcfg.user,
             discord_shared,
-            discord_test: Arc::new(Mutex::new(String::new())),
+            discord_test: Arc::default(),
             discord_test_at: None,
         }
     }
 }
 
-/// Checks GitHub for a newer build (compares the released commit hash with ours).
-fn check_update(ctx: egui::Context, state: Arc<Mutex<UpdateStatus>>) {
-    *state.lock().unwrap() = UpdateStatus::Checking;
+fn check_update(ctx: egui::Context, state: Arc<Mutex<update::Status>>) {
+    *state.lock().unwrap() = update::Status::Checking;
     ctx.request_repaint();
     thread::spawn(move || {
-        let status = match fetch_latest_hash() {
-            Some(latest) => {
-                let mine = env!("BUILD_HASH");
-                let n = mine.len().min(latest.len());
-                if n > 0 && mine[..n] == latest[..n] {
-                    UpdateStatus::UpToDate
-                } else {
-                    UpdateStatus::Available
-                }
-            }
-            None => UpdateStatus::Error,
-        };
+        let status = update::check();
         *state.lock().unwrap() = status;
         ctx.request_repaint();
     });
-}
-
-fn fetch_latest_hash() -> Option<String> {
-    let resp = ureq::get(RELEASE_API)
-        .set("User-Agent", "TarkovSpace-RaidMonitor")
-        .timeout(Duration::from_secs(10))
-        .call()
-        .ok()?;
-    let text = resp.into_string().ok()?;
-    let pos = text.find("hash=")? + "hash=".len();
-    let rest = &text[pos..];
-    let end = rest
-        .find(|c: char| !c.is_ascii_hexdigit())
-        .unwrap_or(rest.len());
-    let h = &rest[..end];
-    if h.is_empty() {
-        None
-    } else {
-        Some(h.to_string())
-    }
 }
 
 /// Open a URL in the default browser (no console flash).
@@ -423,6 +387,18 @@ fn open_url(url: &str) {
     }
 }
 
+static TRAY_THREAD: AtomicU32 = AtomicU32::new(0);
+
+/// The menu can only be changed by the thread that made it.
+fn retranslate_tray() {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
+    let thread = TRAY_THREAD.load(Ordering::Relaxed);
+    if thread != 0 {
+        let _ = unsafe { PostThreadMessageW(thread, WM_APP, WPARAM(0), LPARAM(0)) };
+    }
+}
+
 /// Creates the tray icon on a dedicated thread that runs a Win32 message loop,
 /// so tray/menu events are pumped reliably (independent of the egui loop).
 fn spawn_tray(ctx: egui::Context, visible: Arc<AtomicBool>) {
@@ -436,8 +412,8 @@ fn spawn_tray(ctx: egui::Context, visible: Arc<AtomicBool>) {
             Err(_) => return,
         };
         let menu = Menu::new();
-        let toggle = MenuItem::new("Show / Hide", true, None);
-        let quit = MenuItem::new("Quit", true, None);
+        let toggle = MenuItem::new(tr("Show / Hide"), true, None);
+        let quit = MenuItem::new(tr("Quit"), true, None);
         let _ = menu.append(&toggle);
         let _ = menu.append(&quit);
         let toggle_id = toggle.id().clone();
@@ -490,13 +466,19 @@ fn spawn_tray(ctx: egui::Context, visible: Arc<AtomicBool>) {
 
         // Win32 message loop: dispatches tray + menu messages to their handlers.
         unsafe {
+            use windows::Win32::System::Threading::GetCurrentThreadId;
             use windows::Win32::UI::WindowsAndMessaging::{
-                DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+                DispatchMessageW, GetMessageW, TranslateMessage, MSG, WM_APP,
             };
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            TRAY_THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
+            let mut event = MSG::default();
+            while GetMessageW(&mut event, None, 0, 0).as_bool() {
+                if event.hwnd.is_invalid() && event.message == WM_APP {
+                    toggle.set_text(tr("Show / Hide"));
+                    quit.set_text(tr("Quit"));
+                }
+                let _ = TranslateMessage(&event);
+                DispatchMessageW(&event);
             }
         }
     });
@@ -506,614 +488,109 @@ impl eframe::App for RaidRadar {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Keep ticking so background/tray-driven repaints stay responsive.
         ctx.request_repaint_after(Duration::from_millis(300));
+        self.sync_settings();
 
+        // egui needs the side panels before the central one, or they overlap it.
+        egui::TopBottomPanel::bottom("bottom_bar")
+            .frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(12.0, 10.0)))
+            .show(ctx, |ui| row(ui, 32.0, |ui| self.bottom_bar(ui)));
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(12.0, 12.0)))
+            .show(ctx, |ui| {
+                row(ui, 32.0, |ui| self.header(ui));
+                // Everything below belongs to the open tab and stays inside its border.
+                let page = tab_frame(ui, &mut self.tab);
+                let mut page = ui.new_child(egui::UiBuilder::new().max_rect(page));
+                match self.tab {
+                    Tab::RaidVision => self.vision.ui(&mut page),
+                    Tab::RaidMonitor => self.monitor_page(&mut page),
+                }
+            });
+
+        self.history_modal(ctx);
+        self.discord_modal(ctx);
+    }
+}
+
+impl RaidRadar {
+    /// Hands what changed on screen to the worker thread.
+    fn sync_settings(&mut self) {
         if self.folder != self.prev_folder {
             self.prev_folder = self.folder.clone();
             save_config(&self.folder);
             let _ = self.ctrl.send(self.folder.clone());
         }
-        if self.sound_ui != self.sound.load(Ordering::Relaxed) {
-            self.sound.store(self.sound_ui, Ordering::Relaxed);
-        }
+        self.sound.store(self.sound_ui, Ordering::Relaxed);
+        let config = self.discord_config();
+        *self.discord_shared.lock().unwrap() = config;
+    }
 
-        // Keep the worker's Discord config in sync with the UI fields.
-        {
-            let mut g = self.discord_shared.lock().unwrap();
-            if g.enabled != self.discord_enabled
-                || g.official != self.discord_official
-                || g.webhook != self.discord_webhook
-                || g.token != self.discord_token
-                || g.user != self.discord_user
-            {
-                g.enabled = self.discord_enabled;
-                g.official = self.discord_official;
-                g.webhook = self.discord_webhook.clone();
-                g.token = self.discord_token.clone();
-                g.user = self.discord_user.clone();
-            }
-        }
-
-        let mut style = (*ctx.style()).clone();
-        style.visuals.override_text_color = Some(TEXT);
-        style.visuals.panel_fill = BG;
-        style.visuals.window_fill = BG;
-        ctx.set_style(style);
-
-        let snap = {
-            let s = self.shared.lock().unwrap();
-            (
-                s.monitoring,
-                s.game_running,
-                s.in_raid,
-                s.status.clone(),
-                s.headline.clone(),
-                s.note.clone(),
-                s.current.clone(),
-                s.previous.clone(),
-                s.history.clone(),
-            )
-        };
-        let (
-            monitoring,
-            game_running,
-            in_raid,
-            status,
-            headline,
-            note,
-            current,
-            previous,
-            history,
-        ) = snap;
-
-        // ---- Bottom bar: history + minimize to tray ----
-        // (egui needs side panels before the central one, or they overlap it)
-        egui::TopBottomPanel::bottom("bottom_bar")
-            .frame(
-                egui::Frame::none()
-                    .fill(BG)
-                    .inner_margin(egui::Margin::symmetric(12.0, 10.0)),
-            )
-            .show(ctx, |ui| {
-                row(ui, 32.0, |ui| {
-                    if self.tab == Tab::RaidMonitor {
-                        let label = if history.is_empty() {
-                            "Match history".to_string()
-                        } else {
-                            format!("Match history (last {})", history.len())
-                        };
-                        if ui
-                            .add_sized(
-                                [180.0, 32.0],
-                                egui::Button::new(egui::RichText::new(label).color(BG).strong())
-                                    .fill(ACCENT),
-                            )
-                            .clicked()
-                        {
-                            self.show_history = true;
-                        }
-                        ui.add_space(12.0);
-                    }
-                    ui.label(egui::RichText::new(app_version()).size(10.5).color(MUTED));
-                    ui.add_space(10.0);
-
-                    // Update check
-                    let st = self.update.lock().unwrap().clone();
-                    match st {
-                        UpdateStatus::Idle | UpdateStatus::Error => {
-                            let txt = if st == UpdateStatus::Error {
-                                "Check updates (failed \u{2013} retry)"
-                            } else {
-                                "Check updates"
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(txt).size(11.0).color(TEXT),
-                                    )
-                                    .fill(PANEL),
-                                )
-                                .clicked()
-                            {
-                                check_update(ctx.clone(), self.update.clone());
-                            }
-                        }
-                        UpdateStatus::Checking => {
-                            ui.label(egui::RichText::new("Checking\u{2026}").size(11.0).color(MUTED));
-                        }
-                        UpdateStatus::UpToDate => {
-                            ui.label(
-                                egui::RichText::new("Up to date").size(11.0).color(GREEN),
-                            );
-                        }
-                        UpdateStatus::Available => {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("Update available!")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(BG),
-                                    )
-                                    .fill(ACCENT),
-                                )
-                                .clicked()
-                            {
-                                open_url(RELEASES_URL);
-                            }
-                        }
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_sized(
-                                [150.0, 32.0],
-                                egui::Button::new(
-                                    egui::RichText::new("Minimize to tray").color(TEXT),
-                                )
-                                .fill(PANEL),
-                            )
-                            .clicked()
-                        {
-                            self.visible.store(false, Ordering::Relaxed);
-                            set_window_visible(false);
-                        }
-                    });
-                });
-            });
-
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::none()
-                    .fill(BG)
-                    .inner_margin(egui::Margin::symmetric(12.0, 14.0)),
-            )
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
-
-                // Header
-                ui.horizontal(|ui| {
-                    if let Some(tex) = &self.icon {
-                        ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                            tex.id(),
-                            egui::vec2(28.0, 28.0),
-                        )));
-                        ui.add_space(8.0);
-                    }
-                    // Brand title: "Tarkov" (white) + ".space" (khaki) + product.
-                    ui.scope(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.label(egui::RichText::new("Tarkov").size(20.0).strong().color(TEXT));
-                        ui.label(egui::RichText::new(".space").size(20.0).strong().color(TLD));
-                        ui.label(
-                            egui::RichText::new(" Tools")
-                                .size(20.0)
-                                .strong()
-                                .color(ACCENT),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if self.tab != Tab::RaidMonitor {
-                            return;
-                        }
-                        let test = ui.add(
-                            egui::Button::new(egui::RichText::new("Test").color(BG).strong())
-                                .fill(ACCENT),
-                        );
-                        if test.clicked() {
-                            play_alert();
-                        }
-                        ui.add_space(6.0);
-                        ui.checkbox(&mut self.sound_ui, egui::RichText::new("Sound").color(MUTED));
-                        ui.add_space(8.0);
-                        let (dtxt, dcolor) = if self.discord_enabled {
-                            ("Discord Alerts: ON", GREEN)
-                        } else {
-                            ("Discord Alerts: OFF", MUTED)
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(egui::RichText::new(dtxt).size(12.0).color(dcolor))
-                                    .fill(PANEL),
-                            )
-                            .clicked()
-                        {
-                            self.show_discord = true;
-                        }
-                    });
-                });
-                // Everything below belongs to the open tab and stays inside its border.
-                let page = tab_frame(ui, &mut self.tab);
-                let mut page = ui.new_child(egui::UiBuilder::new().max_rect(page));
-                let ui = &mut page;
-                if self.tab == Tab::RaidVision {
-                    self.vision.ui(ui);
-                    return;
-                }
-                ui.label(
-                    egui::RichText::new("Cross-profile same-raid detector (PMC / SCAV, by IP)")
-                        .size(12.0)
-                        .color(MUTED),
-                );
-                ui.add_space(10.0);
-
-                // Folder input
-                ui.label(
-                    egui::RichText::new("Tarkov Logs folder")
-                        .color(MUTED)
-                        .size(13.0),
-                );
-                ui.horizontal(|ui| {
-                    let avail = ui.available_width() - 100.0;
-                    ui.add_sized(
-                        [avail.max(150.0), 28.0],
-                        egui::TextEdit::singleline(&mut self.folder)
-                            .hint_text(r"e.g. C:\Program Files\Escape from Tarkov\Logs"),
-                    );
-                    let browse = ui.add_sized(
-                        [90.0, 28.0],
-                        egui::Button::new(egui::RichText::new("Browse").color(BG).strong())
-                            .fill(ACCENT),
-                    );
-                    if browse.clicked() {
-                        if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                            self.folder = p.display().to_string();
-                        }
-                    }
-                });
-
-                // Example path hints (Steam vs standalone)
-                ui.label(
-                    egui::RichText::new(
-                        "Steam:  C:\\Steam\\steamapps\\common\\Escape from Tarkov\\build\\Logs",
-                    )
-                    .size(11.0)
-                    .italics()
-                    .color(MUTED),
-                );
-                ui.label(
-                    egui::RichText::new("Standalone:  C:\\Battlestate Games\\Escape from Tarkov\\Logs")
-                        .size(11.0)
-                        .italics()
-                        .color(MUTED),
-                );
-
-                // Status pills (monitoring + game state)
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if monitoring {
-                        status_pill(ui, "Monitoring \u{00b7} live", GREEN);
-                        ui.add_space(8.0);
-                        if game_running {
-                            status_pill(ui, "Game running", GREEN);
-                        } else {
-                            status_pill(ui, "Game closed", RED);
-                        }
-                    } else {
-                        status_pill(ui, "Idle \u{00b7} set a valid Logs folder", MUTED);
-                    }
-                });
-
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(14.0);
-
-                // ---- Result headline (also shows GAME CLOSED) ----
-                let game_off = monitoring && !game_running;
-                let color = if game_off {
-                    RED
-                } else {
-                    match status {
-                        Status::Same => GREEN,
-                        Status::Different => RED,
-                        Status::Info => ACCENT,
-                        Status::Idle => MUTED,
-                    }
-                };
-                let head = if game_off {
-                    "GAME CLOSED".to_string()
-                } else if headline.is_empty() {
-                    "Waiting for a raid\u{2026}".to_string()
-                } else {
-                    headline
-                };
-                let sub = if game_off {
-                    "Escape from Tarkov is not running.".to_string()
-                } else {
-                    note
-                };
-
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.label(egui::RichText::new(head).size(34.0).strong().color(color));
-                            if !sub.is_empty() {
-                                ui.add_space(4.0);
-                                ui.label(egui::RichText::new(&sub).size(13.0).color(MUTED));
-                            }
-                        });
-
-                        ui.add_space(14.0);
-
-                        if let Some(cur) = &current {
-                            let cur_title = if game_off {
-                                "LAST MATCH"
-                            } else if in_raid {
-                                "CURRENT MATCH"
-                            } else {
-                                "LAST MATCH"
-                            };
-                            raid_card(ui, "current", cur_title, cur, color);
-                            if let Some(prev) = &previous {
-                                ui.add_space(8.0);
-                                ui.vertical_centered(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("compared with previous match")
-                                            .size(11.0)
-                                            .color(MUTED),
-                                    );
-                                });
-                                ui.add_space(8.0);
-                                raid_card(ui, "previous", "PREVIOUS MATCH", prev, TEXT);
-                            }
-                        }
-
-                    });
-            });
-
-        // ---- History modal ----
-        if self.show_history {
-            let screen = ctx.screen_rect();
-            let mut close = false;
-            egui::Area::new(egui::Id::new("history_dim"))
-                .order(egui::Order::Middle)
-                .fixed_pos(screen.min)
-                .show(ctx, |ui| {
-                    ui.painter()
-                        .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(160));
-                    if ui.allocate_rect(screen, egui::Sense::click()).clicked() {
-                        close = true;
-                    }
-                });
-            if close {
-                self.show_history = false;
-            }
-
-            egui::Window::new(
-                egui::RichText::new("Match history (last 10)")
-                    .color(ACCENT)
-                    .strong(),
-            )
-            .open(&mut self.show_history)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .frame(
-                egui::Frame::window(&ctx.style())
-                    .fill(BG)
-                    .inner_margin(egui::Margin::same(14.0)),
-            )
-            .show(ctx, |ui| {
-                ui.set_width(400.0);
-                if history.is_empty() {
-                    ui.label(egui::RichText::new("No matches recorded yet.").color(MUTED));
-                } else {
-                    egui::ScrollArea::vertical()
-                        .max_height(420.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            for (i, r) in history.iter().enumerate() {
-                                history_row(ui, i + 1, r);
-                                ui.add_space(6.0);
-                            }
-                        });
-                }
-            });
-        }
-
-        // ---- Discord settings modal ----
-        if self.show_discord {
-            let screen = ctx.screen_rect();
-            let mut close = false;
-            egui::Area::new(egui::Id::new("discord_dim"))
-                .order(egui::Order::Middle)
-                .fixed_pos(screen.min)
-                .show(ctx, |ui| {
-                    ui.painter()
-                        .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(160));
-                    if ui.allocate_rect(screen, egui::Sense::click()).clicked() {
-                        close = true;
-                    }
-                });
-
-            egui::Window::new(egui::RichText::new("Discord alert").color(ACCENT).strong())
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .frame(
-                    egui::Frame::window(&ctx.style())
-                        .fill(BG)
-                        .inner_margin(egui::Margin::same(16.0)),
-                )
-                .show(ctx, |ui| {
-                    ui.set_width(430.0);
-
-                    // Master toggle
-                    ui.checkbox(
-                        &mut self.discord_enabled,
-                        egui::RichText::new("Enable Discord alerts")
-                            .size(15.0)
-                            .strong()
-                            .color(TEXT),
-                    );
-                    ui.label(
-                        egui::RichText::new(
-                            "Get a message when you find a raid (PMC / SCAV, with Same / Different).",
-                        )
-                        .size(12.5)
-                        .color(MUTED),
-                    );
-                    ui.add_space(14.0);
-
-                    // Primary path: official bot (only needs the User ID).
-                    egui::Frame::none()
-                        .fill(PANEL)
-                        .rounding(8.0)
-                        .inner_margin(egui::Margin::same(14.0))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(
-                                egui::RichText::new("Private DM via the Tarkov.space bot")
-                                    .strong()
-                                    .color(TEXT),
-                            );
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new(
-                                    "1) Join our Discord   2) Paste your User ID   \u{2014} no token needed.",
-                                )
-                                .size(12.5)
-                                .color(MUTED),
-                            );
-                            ui.add_space(10.0);
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), 34.0],
-                                    egui::Button::new(
-                                        egui::RichText::new("Join the Tarkov.space Discord")
-                                            .strong()
-                                            .color(BG),
-                                    )
-                                    .fill(ACCENT),
-                                )
-                                .clicked()
-                            {
-                                open_url(DISCORD_INVITE_URL);
-                            }
-                            ui.add_space(10.0);
-                            ui.label(
-                                egui::RichText::new("Your Discord User ID")
-                                    .size(13.0)
-                                    .color(MUTED),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.discord_user)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("e.g. 338463111726235661"),
-                            );
-                            ui.label(
-                                egui::RichText::new(
-                                    "Discord > Settings > Advanced > Developer Mode, then right-click your name > Copy User ID.",
-                                )
-                                .size(12.0)
-                                .color(MUTED),
-                            );
-                        });
-                    ui.add_space(14.0);
-
-                    ui.horizontal(|ui| {
-                        // Cooldown: one test every 10 seconds (anti-spam).
-                        let remaining = self
-                            .discord_test_at
-                            .map(|t| 10.0 - t.elapsed().as_secs_f32())
-                            .unwrap_or(0.0);
-                        let can_test = remaining <= 0.0;
-                        let label = if can_test {
-                            "Send test".to_string()
-                        } else {
-                            format!("Send test ({}s)", remaining.ceil() as i32)
-                        };
-                        if ui
-                            .add_enabled(
-                                can_test,
-                                egui::Button::new(
-                                    egui::RichText::new(label).size(14.0).color(BG).strong(),
-                                )
-                                .fill(ACCENT)
-                                .min_size(egui::vec2(150.0, 36.0)),
-                            )
-                            .clicked()
-                        {
-                            self.discord_test_at = Some(Instant::now());
-                            let cfg = DiscordConfig {
-                                enabled: self.discord_enabled,
-                                official: self.discord_official,
-                                webhook: self.discord_webhook.clone(),
-                                token: self.discord_token.clone(),
-                                user: self.discord_user.clone(),
-                            };
-                            save_discord(&cfg);
-                            let status = self.discord_test.clone();
-                            *status.lock().unwrap() = "Sending\u{2026}".into();
-                            let ctx2 = ctx.clone();
-                            thread::spawn(move || {
-                                let r = discord_send(
-                                    &cfg,
-                                    "\u{2705} Test \u{2014} Tarkov.space Raid Monitor is connected.",
-                                );
-                                *status.lock().unwrap() = match r {
-                                    Ok(()) => "Sent!".into(),
-                                    Err(e) => format!("Failed: {}", e),
-                                };
-                                ctx2.request_repaint();
-                            });
-                        }
-                        ui.add_space(8.0);
-                        let st = self.discord_test.lock().unwrap().clone();
-                        if !st.is_empty() {
-                            let c = if st == "Sent!" {
-                                GREEN
-                            } else if st.starts_with("Failed") {
-                                RED
-                            } else {
-                                MUTED
-                            };
-                            ui.label(egui::RichText::new(st).size(13.0).color(c));
-                        }
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if ui
-                                    .add_sized(
-                                        [110.0, 36.0],
-                                        egui::Button::new(
-                                            egui::RichText::new("Close").size(14.0).color(TEXT),
-                                        )
-                                        .fill(PANEL),
-                                    )
-                                    .clicked()
-                                {
-                                    close = true;
-                                }
-                            },
-                        );
-                    });
-                });
-
-            if close {
-                self.show_discord = false;
-                let cfg = DiscordConfig {
-                    enabled: self.discord_enabled,
-                    official: self.discord_official,
-                    webhook: self.discord_webhook.clone(),
-                    token: self.discord_token.clone(),
-                    user: self.discord_user.clone(),
-                };
-                save_discord(&cfg);
-            }
+    fn discord_config(&self) -> DiscordConfig {
+        DiscordConfig {
+            enabled: self.discord_enabled,
+            official: self.discord_official,
+            webhook: self.discord_webhook.clone(),
+            token: self.discord_token.clone(),
+            user: self.discord_user.clone(),
         }
     }
-}
 
-/// Horizontal row whose items are centered in a fixed height, whatever comes first.
-fn row<R>(ui: &mut egui::Ui, height: f32, content: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let size = egui::vec2(ui.available_width(), height);
-    let layout = egui::Layout::left_to_right(egui::Align::Center);
-    ui.allocate_ui_with_layout(size, layout, |ui| {
-        ui.set_min_height(height);
-        content(ui)
-    })
-    .inner
+    fn header(&mut self, ui: &mut egui::Ui) {
+        if let Some(icon) = &self.icon {
+            ui.image((icon.id(), egui::vec2(28.0, 28.0)));
+        }
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.label(bold("Tarkov", 20.0, TEXT));
+            ui.label(bold(".space", 20.0, TLD));
+            ui.label(bold(" Tools", 20.0, ACCENT));
+        });
+        right(ui, |ui| {
+            let mut language = lang::current();
+            segmented(ui, &mut language, &[(Lang::En, "EN"), (Lang::Pt, "PT")], 38.0);
+            if language != lang::current() {
+                lang::set(language);
+                lang::save();
+                retranslate_tray();
+            }
+        });
+    }
+
+    fn bottom_bar(&mut self, ui: &mut egui::Ui) {
+        ui.label(text(app_version(), 11.5, MUTED));
+        let status = self.update.lock().unwrap().clone();
+        match status {
+            update::Status::Idle | update::Status::Error => {
+                let label = if status == update::Status::Error {
+                    tr("Check failed, try again")
+                } else {
+                    tr("Check updates")
+                };
+                if ui.add(secondary(label)).clicked() {
+                    check_update(ui.ctx().clone(), self.update.clone());
+                }
+            }
+            update::Status::Checking => {
+                ui.label(text(tr("Checking\u{2026}"), 12.5, MUTED));
+            }
+            update::Status::UpToDate => {
+                ui.label(text(tr("Up to date"), 12.5, GREEN));
+            }
+            update::Status::Available(version) => {
+                let label = tr("Get v{version}").replace("{version}", &version);
+                if ui.add(primary(&label)).clicked() {
+                    open_url(&update::release_page(&version));
+                }
+            }
+        }
+        right(ui, |ui| {
+            if ui.add(secondary(tr("Minimize to tray")).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                self.visible.store(false, Ordering::Relaxed);
+                set_window_visible(false);
+            }
+        });
+    }
 }
 
 /// Tabs on top of a bordered page. The open tab shares the page's border and has no
@@ -1179,137 +656,11 @@ fn tab_frame(ui: &mut egui::Ui, tab: &mut Tab) -> egui::Rect {
             rect.center(),
             egui::Align2::CENTER_CENTER,
             text,
-            egui::FontId::proportional(15.5),
+            bold_font(15.0),
             color,
         );
     }
     page.shrink2(egui::vec2(14.0, 12.0))
-}
-
-/// Rounded status badge with a colored dot + label (e.g. "Monitoring · live").
-fn status_pill(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
-    egui::Frame::none()
-        .fill(PANEL)
-        .rounding(11.0)
-        .inner_margin(egui::Margin::symmetric(11.0, 5.0))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(9.0, 10.0), egui::Sense::hover());
-                ui.painter().circle_filled(rect.center(), 4.0, color);
-                ui.add_space(3.0);
-                ui.label(egui::RichText::new(text).color(color).size(12.5).strong());
-            });
-        });
-}
-
-/// Small rounded tag with a colored background.
-fn chip(ui: &mut egui::Ui, text: &str, bg: egui::Color32, fg: egui::Color32) {
-    if text.is_empty() {
-        return;
-    }
-    egui::Frame::none()
-        .fill(bg)
-        .rounding(6.0)
-        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).color(fg).size(11.0).strong());
-        });
-}
-
-/// Renders the side (PMC/SCAV) + game-mode chips right-to-left.
-fn tags(ui: &mut egui::Ui, r: &RaidView) {
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        chip(ui, &r.mode_tag, ACCENT, BG);
-        if !r.side.is_empty() {
-            ui.add_space(5.0);
-            let bg = if r.side == "PMC" { SIDE_PMC } else { SIDE_SCAV };
-            chip(ui, &r.side, bg, TEXT);
-        }
-    });
-}
-
-/// Renders a labeled raid card with the IP prominent.
-fn raid_card(ui: &mut egui::Ui, id: &str, title: &str, r: &RaidView, ip_color: egui::Color32) {
-    egui::Frame::none()
-        .fill(PANEL)
-        .inner_margin(egui::Margin::same(14.0))
-        .rounding(8.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(title).size(11.0).strong().color(ACCENT));
-                tags(ui, r);
-            });
-            ui.add_space(8.0);
-
-            ui.label(
-                egui::RichText::new(&r.ip)
-                    .size(22.0)
-                    .strong()
-                    .monospace()
-                    .color(ip_color),
-            );
-            ui.add_space(8.0);
-
-            egui::Grid::new(id)
-                .num_columns(2)
-                .spacing(egui::vec2(14.0, 7.0))
-                .show(ui, |ui| {
-                    grid_row(ui, "Location:", &r.location);
-                    grid_row(ui, "Mode:", &r.mode);
-                    grid_row(ui, "Profile:", &r.profile);
-                    grid_row(ui, "Time:", &r.time);
-                });
-        });
-}
-
-fn grid_row(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.label(egui::RichText::new(label).size(12.5).color(MUTED));
-    ui.label(egui::RichText::new(value).size(13.5).color(TEXT));
-    ui.end_row();
-}
-
-/// Compact one-entry row used inside the history list.
-fn history_row(ui: &mut egui::Ui, idx: usize, r: &RaidView) {
-    egui::Frame::none()
-        .fill(PANEL)
-        .inner_margin(egui::Margin::same(10.0))
-        .rounding(6.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("{}.", idx))
-                        .size(13.0)
-                        .strong()
-                        .color(MUTED),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(&r.ip)
-                        .monospace()
-                        .strong()
-                        .size(15.0)
-                        .color(ACCENT),
-                );
-                tags(ui, r);
-            });
-            ui.add_space(2.0);
-            ui.label(
-                egui::RichText::new(format!(
-                    "{}  \u{00b7}  {}  \u{00b7}  {}",
-                    r.location, r.mode, r.time
-                ))
-                .size(11.5)
-                .color(MUTED),
-            );
-            ui.label(
-                egui::RichText::new(format!("Profile: {}", r.profile))
-                    .size(11.0)
-                    .color(MUTED),
-            );
-        });
 }
 
 // ---- Background monitoring worker ----
@@ -1432,11 +783,10 @@ fn run_check(
         s.status = ev.status;
         s.headline = ev.headline;
         s.note = ev.note;
-        s.session = ev.session;
         s.current = ev.current;
         s.previous = ev.previous;
         s.history = ev.history;
-        s.updates = s.updates.wrapping_add(1);
+        s.checked = true;
     }
     ctx.request_repaint();
 
@@ -1460,7 +810,6 @@ struct Eval {
     status: Status,
     headline: String,
     note: String,
-    session: String,
     current: Option<RaidView>,
     previous: Option<RaidView>,
     history: Vec<RaidView>,
@@ -1477,7 +826,6 @@ impl Eval {
             status,
             headline: headline.into(),
             note: note.into(),
-            session: String::new(),
             current: None,
             previous: None,
             history: Vec::new(),
@@ -1498,8 +846,8 @@ fn evaluate(
         return Eval::simple(
             false,
             Status::Idle,
-            "Waiting\u{2026}",
-            "Select your Tarkov Logs folder above to start.",
+            msg("Waiting\u{2026}"),
+            msg("Choose your Tarkov Logs folder above to start."),
         );
     }
     let root = Path::new(root);
@@ -1507,8 +855,8 @@ fn evaluate(
         return Eval::simple(
             false,
             Status::Info,
-            "INVALID FOLDER",
-            "The path is not a valid folder.",
+            msg("INVALID FOLDER"),
+            msg("This path is not a folder."),
         );
     }
 
@@ -1517,14 +865,10 @@ fn evaluate(
         return Eval::simple(
             true,
             Status::Info,
-            "MONITORING",
-            "No session folder yet \u{2014} start the game.",
+            msg("MONITORING"),
+            msg("No session folder yet. Start the game."),
         );
     }
-    let session = subs[0]
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
 
     // Resolve local player identity once (cached to disk).
     if !pctx.resolved {
@@ -1537,13 +881,11 @@ fn evaluate(
         *initialized = true;
         last_key.clear();
         let note = if find_application_log(&subs[0]).is_none() {
-            "No application log yet in this session."
+            msg("No application log yet in this session.")
         } else {
-            "No raid detected yet."
+            msg("No raid detected yet.")
         };
-        let mut e = Eval::simple(true, Status::Info, "MONITORING", note);
-        e.session = session;
-        return e;
+        return Eval::simple(true, Status::Info, msg("MONITORING"), note);
     }
 
     let history: Vec<RaidView> = recent.iter().map(|r| build_view(r, pctx)).collect();
@@ -1589,9 +931,8 @@ fn evaluate(
             game_running,
             in_raid,
             status: Status::Idle,
-            headline: "IN MENU".into(),
-            note: "Not in a raid \u{2014} waiting for the next one.".into(),
-            session,
+            headline: msg("IN MENU").into(),
+            note: msg("Not in a raid. Waiting for the next one.").into(),
             current: cur_view,
             previous: None,
             history,
@@ -1626,16 +967,16 @@ fn evaluate(
     let discord_msg = if new_raid_live {
         // Bold headline, English, no emoji.
         let head = if cur_side == "PMC" {
-            "Raid found \u{2014} PMC"
+            "Raid found: PMC"
         } else if cur_side == "SCAV" {
             if pmc_to_scav {
                 if same {
-                    "SAME RAID \u{2014} SCAV in your previous PMC raid"
+                    "SAME RAID: SCAV in your previous PMC raid"
                 } else {
-                    "Raid found \u{2014} SCAV (different raid)"
+                    "Raid found: SCAV (different raid)"
                 }
             } else {
-                "Raid found \u{2014} SCAV"
+                "Raid found: SCAV"
             }
         } else {
             "Raid found"
@@ -1657,15 +998,15 @@ fn evaluate(
     if pmc_to_scav {
         let is_new_same = same && in_raid && was_initialized && key_changed;
         let (status, headline) = if same {
-            (Status::Same, "SAME RAID")
+            (Status::Same, msg("SAME RAID"))
         } else {
-            (Status::Different, "DIFFERENT RAID")
+            (Status::Different, msg("DIFFERENT RAID"))
         };
         let note = match (same, in_raid) {
-            (true, true) => "You entered the SAME raid as your previous PMC match.",
-            (false, true) => "Different raid from your previous PMC match.",
-            (true, false) => "Your last SCAV was the SAME raid as your previous PMC match.",
-            (false, false) => "Your last SCAV was a different raid from your previous PMC match.",
+            (true, true) => msg("You entered the same raid as your previous PMC match."),
+            (false, true) => msg("Different raid from your previous PMC match."),
+            (true, false) => msg("Your last SCAV was in the same raid as your previous PMC match."),
+            (false, false) => msg("Your last SCAV was in a different raid from your previous PMC match."),
         };
         return Eval {
             monitoring: true,
@@ -1674,7 +1015,6 @@ fn evaluate(
             status,
             headline: headline.into(),
             note: note.into(),
-            session,
             current: Some(cur_view),
             previous: prev_view,
             history,
@@ -1687,14 +1027,14 @@ fn evaluate(
     let (status, headline, note) = if in_raid {
         (
             Status::Info,
-            "IN RAID",
-            "In a raid \u{2014} same-raid check runs when you enter as SCAV.",
+            msg("IN RAID"),
+            msg("The same-raid check runs when you enter as SCAV."),
         )
     } else {
         (
             Status::Idle,
-            "IN MENU",
-            "Not in a raid \u{2014} waiting for the next one.",
+            msg("IN MENU"),
+            msg("Not in a raid. Waiting for the next one."),
         )
     };
     Eval {
@@ -1704,7 +1044,6 @@ fn evaluate(
         status,
         headline: headline.into(),
         note: note.into(),
-        session,
         current: Some(cur_view),
         previous: None,
         history,

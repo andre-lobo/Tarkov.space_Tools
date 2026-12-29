@@ -10,6 +10,7 @@
 
 use super::gamma::{self, Display, Outcome, Ramp, Settings};
 use super::keys::{self, Hotkey};
+use crate::lang::tr;
 use super::profiles::{self, Contents, Profile, NORMAL};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
@@ -67,7 +68,7 @@ impl State {
         let mut notice = None;
         let contents = profiles::load(&path).unwrap_or_else(|e| {
             if e.kind() != std::io::ErrorKind::NotFound {
-                notice = Some(format!("Could not read your profiles: {e}"));
+                notice = Some(tr("Could not read your profiles: {error}").replace("{error}", &e.to_string()));
             }
             Contents {
                 profiles: vec![Profile {
@@ -212,7 +213,7 @@ impl State {
     /// New profile from the current sliders, with a free name. Returns the name.
     pub fn create(&mut self) -> String {
         let name = (1..)
-            .map(|n| format!("New preset {n}"))
+            .map(|n| tr("New preset {n}").replace("{n}", &n.to_string()))
             .find(|name| self.profile(name).is_none())
             .unwrap_or_default();
         self.profiles.push(Profile {
@@ -233,7 +234,7 @@ impl State {
             return;
         }
         if self.profile(&new).is_some() {
-            self.notice = Some(format!("There is already a preset called \"{new}\"."));
+            self.notice = Some(tr("There is already a preset called \"{name}\".").replace("{name}", &new));
             return;
         }
         if let Some(p) = self.profiles.iter_mut().find(|p| p.name == old) {
@@ -267,11 +268,11 @@ impl State {
             if p.name == name {
                 p.hotkey = hotkey;
             } else if hotkey.is_some() && p.hotkey == hotkey {
-                self.notice = Some(format!(
-                    "{} was moved here from \"{}\".",
-                    hotkey.unwrap(),
-                    p.name
-                ));
+                self.notice = Some(
+                    tr("{key} was moved here from \"{name}\".")
+                        .replace("{key}", &hotkey.unwrap().to_string())
+                        .replace("{name}", &p.name),
+                );
                 p.hotkey = None;
             }
         }
@@ -284,7 +285,7 @@ impl State {
         let imported = match profiles::load(path) {
             Ok(c) => c.profiles,
             Err(e) => {
-                self.notice = Some(format!("Could not read that file: {e}"));
+                self.notice = Some(tr("Could not read that file: {error}").replace("{error}", &e.to_string()));
                 return;
             }
         };
@@ -292,7 +293,7 @@ impl State {
             p.name == NORMAL && p.hotkey.is_none() && p.settings == Settings::default()
         };
         if imported.iter().all(is_blank) {
-            self.notice = Some("No color presets found in that file.".into());
+            self.notice = Some(tr("No color presets found in that file.").into());
             return;
         }
         let count = imported.len();
@@ -312,7 +313,7 @@ impl State {
             let active = self.active.clone();
             self.activate(&active);
         }
-        self.notice = Some(format!("Imported {count} presets."));
+        self.notice = Some(tr("Imported {n} presets.").replace("{n}", &count.to_string()));
         self.save();
     }
 
@@ -323,7 +324,7 @@ impl State {
             keep_applied: self.keep_applied,
         };
         if let Err(e) = profiles::save(&self.path, &contents) {
-            self.notice = Some(format!("Could not save your profiles: {e}"));
+            self.notice = Some(tr("Could not save your profiles: {error}").replace("{error}", &e.to_string()));
         }
     }
 
@@ -341,6 +342,30 @@ impl State {
         }
         self.live.clear();
     }
+}
+
+/// Presets for the pictures of the app. Nothing is saved or applied: the engine
+/// thread is never started and the file does not exist.
+#[cfg(feature = "shots")]
+pub fn sample() -> Shared {
+    let mut state = State::new(PathBuf::from("no-such-file.ini"));
+    let preset = |name: &str, vk, gamma, brightness, contrast| Profile {
+        name: name.into(),
+        settings: [gamma::Channel { gamma, brightness, contrast }; 3],
+        hotkey: Some(Hotkey { vk, mods: 0 }),
+    };
+    state.profiles = vec![
+        preset(NORMAL, 0x74, 1.0, 0.0, 1.0),
+        preset("Customs", 0x75, 1.35, 0.02, 1.05),
+        preset("Factory night", 0x76, 2.1, 0.06, 1.1),
+        preset("Interchange", 0x77, 1.7, 0.04, 1.1),
+        preset("Night raid", 0x78, 1.9, 0.05, 1.12),
+    ];
+    state.displays = vec![Display { device: "sample".into(), label: "Display 1".into() }];
+    state.active = "Night raid".into();
+    state.all = state.profiles[4].settings;
+    state.outcome = Some(Outcome::Applied);
+    Arc::new(Mutex::new(state))
 }
 
 pub fn start(ctx: egui::Context) -> Shared {
