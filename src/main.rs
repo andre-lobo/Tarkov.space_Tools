@@ -1003,10 +1003,10 @@ fn evaluate(
             (Status::Different, msg("DIFFERENT RAID"))
         };
         let note = match (same, in_raid) {
-            (true, true) => msg("You entered the same raid as your previous PMC match."),
-            (false, true) => msg("Different raid from your previous PMC match."),
-            (true, false) => msg("Your last SCAV was in the same raid as your previous PMC match."),
-            (false, false) => msg("Your last SCAV was in a different raid from your previous PMC match."),
+            (true, true) => msg("Your SCAV joined the raid your PMC was in."),
+            (false, true) => msg("Your SCAV joined a different raid from your PMC."),
+            (true, false) => msg("Your last SCAV joined the raid your PMC was in."),
+            (false, false) => msg("Your last SCAV joined a different raid from your PMC."),
         };
         return Eval {
             monitoring: true,
@@ -1028,7 +1028,7 @@ fn evaluate(
         (
             Status::Info,
             msg("IN RAID"),
-            msg("The same-raid check runs when you enter as SCAV."),
+            msg("The comparison is made when you enter as SCAV."),
         )
     } else {
         (

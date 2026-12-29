@@ -14,6 +14,8 @@ gerais, os textos do site e o comando de publicar.
 - Texto de tela em inglês e português, sempre por `tr("...")`, sem travessão (`–` ou `—`).
   Mensagem do Discord sai **só em inglês**, sem emoji, com os rótulos em negrito.
 - Nunca traduzir raid, PMC, SCAV, preset, nem nome de mapa ou de modo.
+- "Mesma raid" sozinho não diz nada a quem não conhece o app. Escreva o que aconteceu:
+  "O seu SCAV entrou na raid em que o seu PMC estava."
 - "Same raid" só é avaliado de PMC para SCAV. O contrário não interessa.
 - O `.exe` usa CRT estática (`.cargo/config.toml`) para rodar sem instalar nada.
 - A janela tem tamanho fixo (660 x 760) e as telas cabem sem rolagem.
@@ -53,9 +55,11 @@ para desenhar depois é marcado com `msg("...")`.
 **Mudar o visual:** use as cores e peças de `theme.rs`. Depois tire as fotos e olhe as duas
 línguas, porque o português é mais longo:
 
-```bash
-cargo run --features shots -- <pasta>
+```powershell
+pwsh D:\Projetos\TarkovBook\scripts\dev\fotos-tools.ps1 -Pasta C:\fotos
 ```
+
+O script compila com `--features shots` e abre o app em uma área de trabalho invisível.
 
 Esse modo não lê logs, não registra atalho e não muda as cores do monitor.
 

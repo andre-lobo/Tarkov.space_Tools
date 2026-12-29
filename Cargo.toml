@@ -1,6 +1,6 @@
 [package]
 name = "raidradar"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "Tarkov.space Tools: raid monitor and monitor color presets"
 

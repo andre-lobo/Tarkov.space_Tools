@@ -50,7 +50,7 @@ impl RaidRadar {
         let earlier: Vec<&RaidView> = now.history.iter().filter(shown).collect();
         ui.add_space(2.0);
         row(ui, 26.0, |ui| {
-            ui.label(bold(tr("EARLIER MATCHES"), 11.5, ACCENT));
+            ui.label(bold(tr("HISTORY"), 11.5, ACCENT));
             right(ui, |ui| {
                 let label = tr("See all ({n})").replace("{n}", &now.history.len().to_string());
                 if !now.history.is_empty() && ui.add(secondary(&label)).clicked() {
@@ -87,7 +87,7 @@ impl RaidRadar {
                     play_alert();
                 }
                 ui.checkbox(&mut self.sound_ui, text(tr("Sound"), 13.0, TEXT))
-                    .on_hover_text(tr("Play a sound when you enter the same raid"));
+                    .on_hover_text(tr("Play a sound when your SCAV joins the raid your PMC was in"));
                 let (label, color) = if self.discord_enabled {
                     (tr("Discord: on"), GREEN)
                 } else {
@@ -158,7 +158,7 @@ impl RaidRadar {
         let history = self.shared.lock().unwrap().history.clone();
         let close = modal(ctx, tr("Match history"), 470.0, |ui| {
             ui.label(text(
-                tr("The last 10 matches, even from before the game was restarted."),
+                tr("Your last 10 matches. They stay here even after you close the game."),
                 12.5,
                 MUTED,
             ));
@@ -184,7 +184,7 @@ impl RaidRadar {
                 bold(tr("Send me a private message for every raid"), 14.0, TEXT),
             );
             ui.label(text(
-                tr("It says the map, the server, if you are PMC or SCAV, and if it is the same raid."),
+                tr("It has the map, the server, if you are PMC or SCAV, and the result of the comparison."),
                 12.5,
                 MUTED,
             ));

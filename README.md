@@ -26,10 +26,11 @@ allowed curve is used and the app says so.
 
 ## Raid Monitor
 
-"I died as PMC, then ran in as SCAV: is it the same raid?"
+Your PMC died and you went back in as SCAV. Did the SCAV join the raid your PMC was in?
+Raid Monitor compares the server of both matches and tells you.
 
-- **`SAME RAID`** (green, with sound) or **`DIFFERENT RAID`** (red) when you enter as SCAV
-  after a PMC raid. Compared by the server's IP **and** port, side by side.
+- **`SAME RAID`** (green, with sound) or **`DIFFERENT RAID`** (red), compared by the
+  server's IP **and** port, with both matches side by side.
 - Live state from the logs: game closed, in menu, in raid.
 - Last 10 matches, across game restarts, with map, mode, PMC / SCAV and time.
 - Optional private Discord message for every raid found.

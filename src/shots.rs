@@ -186,9 +186,9 @@ fn verdict(app: &mut RaidRadar, same: bool) {
         status: if same { Status::Same } else { Status::Different },
         headline: if same { msg("SAME RAID") } else { "DIFFERENT RAID" }.into(),
         note: if same {
-            msg("You entered the same raid as your previous PMC match.")
+            msg("Your SCAV joined the raid your PMC was in.")
         } else {
-            "Different raid from your previous PMC match."
+            "Your SCAV joined a different raid from your PMC."
         }
         .into(),
         history: vec![
